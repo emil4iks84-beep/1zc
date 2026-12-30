@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>для тебя</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#000;touch-action:none;user-select:none;-webkit-user-select:none}
+  canvas{position:fixed;left:0;top:0;width:100%;height:100%;display:block}
+  #title{position:fixed;left:0;width:100%;top:9%;transform:translateY(-50%);text-align:center;white-space:nowrap;pointer-events:none;
+    color:#ff87c3;font:italic 40px "Segoe Script","Gabriola","Snell Roundhand","Comic Sans MS","DejaVu Serif",Georgia,serif;
+    text-shadow:0 0 4px #ff87c3,0 0 12px #ff3791,0 0 28px #ff3791}
+  #err{position:fixed;top:50%;width:100%;text-align:center;color:#ff87c3;font:18px sans-serif;display:none}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="title">для тебя:</div>
+<div id="err">Не удалось запустить анимацию на этом устройстве ❤️</div>
+<script>
+"use strict";
+// ---------- настройки (как в rose.py) ----------
+const N_FILL = 4200, N_EDGE = 1200, N = N_FILL + N_EDGE;
+const SPIN = 0.32, TILT = 0.92;
+const T_BUILD = 7.0, T_HOLD = 13.0, T_BREAK = 5.5, T_DARK = 0.8;
+const CYCLE = T_BUILD + T_HOLD + T_BREAK + T_DARK;
+const SHADES = 20, ALPHAS = 8, TAU = Math.PI * 2, N_SPARK = 90;
+
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg && tg.initData !== undefined) {
+  const safe = f => { try { f(); } catch (e) {} };   // старые версии Telegram
+  safe(() => tg.ready());
+  safe(() => tg.expand());
+  safe(() => tg.setHeaderColor("#000000"));
+  safe(() => tg.setBackgroundColor("#000000"));
+  safe(() => tg.disableVerticalSwipes());
+  if (tg.platform === "ios" || tg.platform === "android") safe(() => tg.requestFullscreen());
+}
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const smooth = p => { p = clamp(p, 0, 1); return p * p * (3 - 2 * p); };
+
+// ---------- геометрия розы ----------
+function roseSurface(x, t) {
+  const phi = (Math.PI / 2) * Math.exp(-t / (8 * Math.PI));
+  const m = (((3.6 * t) % TAU) + TAU) % TAU;           // как np.mod
+  const a = 1.25 * (1 - m / Math.PI) ** 2 - 0.25;
+  const petal = 1 - 0.5 * a * a;
+  const curl = 1.95653 * x * x * (1.27689 * x - 1) ** 2 * Math.sin(phi);
+  const r = petal * (x * Math.sin(phi) + curl * Math.cos(phi));
+  const h = petal * (x * Math.cos(phi) - curl * Math.sin(phi));
+  return [r * Math.sin(t), h, r * Math.cos(t)];
+}
+
+const pts = new Float32Array(N * 3), nrm = new Float32Array(N * 3), tng = new Float32Array(N * 3);
+const radial = new Float32Array(N), edge = new Float32Array(N), jitter = new Float32Array(N);
+const kind = new Uint8Array(N), size = new Uint8Array(N);
+
+(function makeRose() {
+  const tMin = -TAU, tMax = 15 * Math.PI, e = 1e-4;
+  for (let i = 0; i < N; i++) {
+    let t, x;
+    if (i < N_FILL) {
+      t = tMin + (tMax - tMin) * Math.pow(Math.random(), 0.7);
+      x = Math.pow(rand(0.04, 1), 0.6);
+    } else {
+      t = tMin + (tMax - tMin) * (i - N_FILL) / (N_EDGE - 1);
+      x = rand(0.985, 1);
+      edge[i] = 1;
+    }
+    const p = roseSurface(x, t), u = roseSurface(x + e, t), v = roseSurface(x, t + e);
+    const du = [u[0] - p[0], u[1] - p[1], u[2] - p[2]];
+    const dv = [v[0] - p[0], v[1] - p[1], v[2] - p[2]];
+    const n = [du[1] * dv[2] - du[2] * dv[1], du[2] * dv[0] - du[0] * dv[2], du[0] * dv[1] - du[1] * dv[0]];
+    const ln = Math.hypot(...n) + 1e-12, lt = Math.hypot(...dv) + 1e-12;
+    for (let k = 0; k < 3; k++) {
+      pts[i * 3 + k] = p[k];
+      nrm[i * 3 + k] = n[k] / ln;
+      tng[i * 3 + k] = dv[k] / lt;
+    }
+    radial[i] = x;
+    const q = Math.random();
+    kind[i] = q < 0.55 ? 0 : q < 0.85 ? 1 : 2;
+    size[i] = Math.floor(Math.random() * 3);
+    if (edge[i]) size[i] = Math.min(size[i], 1);
+    jitter[i] = rand(-0.05, 0.07);
+  }
+  let lo = Infinity, hi = -Infinity, rmax = 0;
+  for (let i = 0; i < N; i++) { lo = Math.min(lo, pts[i * 3 + 1]); hi = Math.max(hi, pts[i * 3 + 1]); }
+  for (let i = 0; i < N; i++) {
+    pts[i * 3 + 1] -= (hi + lo) / 2;
+    rmax = Math.max(rmax, Math.hypot(pts[i * 3], pts[i * 3 + 2]));
+  }
+  for (let i = 0; i < N * 3; i++) pts[i] /= rmax;
+})();
+
+// ---------- палитра ----------
+const PALETTE = (() => {
+  const stops = [[0, [70, 4, 38]], [0.35, [168, 14, 90]], [0.65, [255, 55, 145]],
+                 [0.85, [255, 140, 190]], [1, [255, 232, 242]]];
+  const out = [];
+  for (let k = 0; k < SHADES; k++) {
+    const u = k / (SHADES - 1);
+    let j = 1;
+    while (j < stops.length - 1 && u > stops[j][0]) j++;
+    const [a, ca] = stops[j - 1], [b, cb] = stops[j], f = (u - a) / (b - a);
+    out.push(ca.map((c, i) => Math.floor(c + (cb[i] - c) * f)));
+  }
+  return out;
+})();
+
+// ---------- WebGL ----------
+const canvas = document.getElementById("c");
+const gl = canvas.getContext("webgl", { alpha: false, antialias: false });
+if (!gl) document.getElementById("err").style.display = "block";
+
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, "precision mediump float;" + fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+
+const spriteProg = program(
+  `attribute vec2 pos; attribute vec2 uv; attribute vec4 col; uniform vec2 res;
+   varying vec2 vUv; varying vec4 vCol;
+   void main(){ vUv=uv; vCol=col; gl_Position=vec4(pos.x/res.x*2.0-1.0, 1.0-pos.y/res.y*2.0, 0.0, 1.0); }`,
+  `varying vec2 vUv; varying vec4 vCol; uniform sampler2D tex;
+   void main(){ gl_FragColor = texture2D(tex, vUv) * vCol; }`);
+
+const QUAD_VS = `attribute vec2 pos; varying vec2 vUv;
+  void main(){ vUv = pos*0.5+0.5; gl_Position = vec4(pos,0.0,1.0); }`;
+const copyProg = program(QUAD_VS,
+  `varying vec2 vUv; uniform sampler2D tex; uniform vec2 off; uniform vec3 tint;
+   void main(){
+     vec3 c = texture2D(tex, vUv+off).rgb + texture2D(tex, vUv-off).rgb
+            + texture2D(tex, vUv+vec2(off.x,-off.y)).rgb + texture2D(tex, vUv+vec2(-off.x,off.y)).rgb;
+     gl_FragColor = vec4(c*0.25*tint, 1.0); }`);
+const haloProg = program(QUAD_VS,
+  `varying vec2 vUv; uniform vec2 res; uniform vec2 center; uniform float radius; uniform float power;
+   void main(){
+     vec2 p = vec2(vUv.x*res.x, (1.0-vUv.y)*res.y);
+     float f = pow(max(0.0, 1.0-distance(p,center)/radius), 1.8);
+     gl_FragColor = vec4(vec3(70.0,6.0,40.0)/255.0*f*power, 1.0); }`);
+
+const quad = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, -1, 1, 1, -1, 1, 1]), gl.STATIC_DRAW);
+const dyn = gl.createBuffer();
+const STRIDE = 8, verts = new Float32Array((N + N_SPARK) * 6 * STRIDE);
+
+function texture(source, w, h) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
+                        [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+    gl.texParameteri(gl.TEXTURE_2D, k, v);
+  if (source) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  return t;
+}
+
+function target(w, h) {
+  const tex = texture(null, w, h), fb = gl.createFramebuffer();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+  return { tex, fb, w, h };
+}
+
+// ---------- атлас надписей, сердечек и блёсток ----------
+let atlas, rects;
+function buildAtlas(fontPx, H, dpr) {
+  const cv = document.createElement("canvas");
+  cv.width = cv.height = 1024;
+  const c = cv.getContext("2d");
+  let x = 2, y = 2, row = 0;
+  const place = (w, h, paint) => {
+    w = Math.ceil(w); h = Math.ceil(h);
+    if (x + w + 2 > 1024) { x = 2; y += row + 4; row = 0; }
+    c.save(); c.translate(x, y); paint(w, h); c.restore();
+    const r = { u0: x / 1024, v0: y / 1024, u1: (x + w) / 1024, v1: (y + h) / 1024, w, h };
+    x += w + 4; row = Math.max(row, h);
+    return r;
+  };
+  const sizes = [0.85, 1.0, 1.2].map(k => fontPx * k * dpr);
+  rects = { words: [[], [], []], stars: [] };
+  sizes.forEach((s, i) => {
+    const font = `bold ${s}px "Segoe UI",Arial,Helvetica,sans-serif`;
+    ["для тебя", "я для тебя"].forEach((word, k) => {
+      c.font = font;
+      rects.words[k][i] = place(c.measureText(word).width + 2, s * 1.35, (w, h) => {
+        c.font = font; c.fillStyle = "#fff"; c.textBaseline = "middle"; c.fillText(word, 1, h / 2);
+      });
+    });
+    rects.words[2][i] = place(s, s, () => {
+      c.fillStyle = "#fff"; c.beginPath();
+      for (let j = 0; j < 48; j++) {
+        const a = TAU * j / 48;
+        const hx = 16 * Math.sin(a) ** 3;
+        const hy = 13 * Math.cos(a) - 5 * Math.cos(2 * a) - 2 * Math.cos(3 * a) - Math.cos(4 * a);
+        c.lineTo(s / 2 + hx * s / 36, s / 2 - hy * s / 36 - s * 0.04);
+      }
+      c.fill();
+    });
+  });
+  for (const k of [220, 140, 90]) {
+    const r = Math.max(3, Math.floor(H / k)), d = r * 2 + 1;
+    rects.stars.push(place(d * dpr, d * dpr, () => {
+      c.scale(dpr, dpr);
+      for (let i = r; i > 0; i--) {
+        const v = 1 - i / (r + 1);
+        c.fillStyle = `rgb(${255 * v | 0},${190 * v | 0},${225 * v | 0})`;
+        c.fillRect(r - i, r, i * 2 + 1, 1);
+        c.fillRect(r, r - i, 1, i * 2 + 1);
+      }
+      c.fillStyle = "#ffebf5";
+      c.beginPath(); c.arc(r + .5, r + .5, Math.max(1, r / 5), 0, TAU); c.fill();
+    }));
+  }
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  if (atlas) gl.deleteTexture(atlas);
+  atlas = texture(cv);
+}
+
+// ---------- размеры экрана ----------
+let W = 0, H = 0, DPR = 1, scale = 1, cx = 0, cy = 0, scene, quarter, tiny;
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (!w || !h || (w === W && h === H && dpr === DPR)) return;
+  W = w; H = h; DPR = dpr;
+  canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR);
+  scale = Math.min(H * 0.39, W * 0.44);
+  cx = W / 2; cy = H * 0.55;
+  // пропорция надписи и цветка как в оригинале на 1080p, но не мельче 6 px
+  buildAtlas(Math.max(6, scale * 0.0237), H, DPR);
+  for (const t of [scene, quarter, tiny]) if (t) { gl.deleteTexture(t.tex); gl.deleteFramebuffer(t.fb); }
+  const cw = canvas.width, ch = canvas.height;
+  scene = target(cw, ch);
+  quarter = target(Math.max(1, W >> 2), Math.max(1, H >> 2));
+  tiny = target(Math.max(1, W / 14 | 0), Math.max(1, H / 14 | 0));
+  const title = document.getElementById("title");
+  title.style.fontSize = Math.min(Math.max(30, H / 15), W / 7) + "px";
+}
+
+// ---------- анимация ----------
+const startX = new Float32Array(N), startY = new Float32Array(N), flyX = new Float32Array(N), flyY = new Float32Array(N);
+const born = new Float32Array(N), go = new Float32Array(N), leave = new Float32Array(N);
+function newScatter() {
+  for (let i = 0; i < N; i++) {
+    startX[i] = rand(-0.5, 0.5); startY[i] = rand(-0.5, 0.5);        // в долях экрана
+    const a = rand(0, TAU), s = rand(0.15, 1) * 0.75;
+    flyX[i] = Math.cos(a) * s; flyY[i] = Math.sin(a) * s;            // в долях высоты
+    born[i] = rand(0, 1.8);
+    go[i] = 1.4 + (1 - radial[i]) * 0.8 + rand(0, 1.6);
+    leave[i] = (1 - radial[i]) * 1.4 + rand(0, 0.7);
+  }
+}
+
+const sparkId = [], sparkPhase = [], sparkSpeed = [];
+{
+  const used = new Set();
+  while (used.size < N_SPARK) used.add(Math.floor(Math.random() * N));
+  for (const i of used) { sparkId.push(i); sparkPhase.push(rand(0, TAU)); sparkSpeed.push(rand(1.5, 4)); }
+}
+
+const xs = new Float32Array(N), ys = new Float32Array(N), zs = new Float32Array(N);
+const angs = new Float32Array(N), alphas = new Uint8Array(N), shades = new Uint8Array(N);
+const order = Array.from({ length: N }, (_, i) => i);
+let nv = 0;
+
+function pushSprite(x, y, r, ang, red, green, blue, a) {
+  const c = Math.cos(ang), s = Math.sin(ang), hw = r.w / 2, hh = r.h / 2;   // пиксели canvas
+  const x0 = x * DPR, y0 = y * DPR;
+  const corner = (dx, dy, u, v) => {
+    verts[nv++] = x0 + dx * c + dy * s;
+    verts[nv++] = y0 - dx * s + dy * c;
+    verts[nv++] = u; verts[nv++] = v;
+    verts[nv++] = red * a; verts[nv++] = green * a; verts[nv++] = blue * a; verts[nv++] = a;
+  };
+  corner(-hw, -hh, r.u0, r.v0); corner(hw, -hh, r.u1, r.v0); corner(-hw, hh, r.u0, r.v1);
+  corner(-hw, hh, r.u0, r.v1); corner(hw, -hh, r.u1, r.v0); corner(hw, hh, r.u1, r.v1);
+}
+
+function drawSprites(additive) {
+  if (!nv) return;
+  gl.useProgram(spriteProg);
+  gl.uniform2f(gl.getUniformLocation(spriteProg, "res"), canvas.width, canvas.height);
+  gl.bindTexture(gl.TEXTURE_2D, atlas);
+  gl.bindBuffer(gl.ARRAY_BUFFER, dyn);
+  gl.bufferData(gl.ARRAY_BUFFER, verts.subarray(0, nv), gl.DYNAMIC_DRAW);
+  const locs = [["pos", 2, 0], ["uv", 2, 2], ["col", 4, 4]].map(([name, count, offset]) => {
+    const l = gl.getAttribLocation(spriteProg, name);
+    gl.enableVertexAttribArray(l);
+    gl.vertexAttribPointer(l, count, gl.FLOAT, false, STRIDE * 4, offset * 4);
+    return l;
+  });
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.ONE, additive ? gl.ONE : gl.ONE_MINUS_SRC_ALPHA);
+  gl.drawArrays(gl.TRIANGLES, 0, nv / STRIDE);
+  locs.forEach(l => gl.disableVertexAttribArray(l));
+}
+
+function drawQuad(prog, dest, additive) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, dest ? dest.fb : null);
+  gl.viewport(0, 0, dest ? dest.w : canvas.width, dest ? dest.h : canvas.height);
+  if (additive) { gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); } else gl.disable(gl.BLEND);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+  const l = gl.getAttribLocation(prog, "pos");
+  gl.enableVertexAttribArray(l);
+  gl.vertexAttribPointer(l, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLES, 0, 6);
+  gl.disableVertexAttribArray(l);
+}
+
+function copy(src, dest, offX, offY, tint, additive) {
+  gl.useProgram(copyProg);
+  gl.bindTexture(gl.TEXTURE_2D, src.tex);
+  gl.uniform2f(gl.getUniformLocation(copyProg, "off"), offX, offY);
+  gl.uniform3f(gl.getUniformLocation(copyProg, "tint"), tint[0], tint[1], tint[2]);
+  drawQuad(copyProg, dest, additive);
+}
+
+let t = 0, total = 0, last = null;
+const L = (() => { const v = [-0.35, 0.55, 0.75], l = Math.hypot(...v); return v.map(a => a / l); })();
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  resize();
+  if (!W) return;
+  const dt = last === null ? 0 : Math.min((now - last) / 1000, 0.05);
+  last = now; t += dt; total += dt;
+  if (t >= CYCLE) { t -= CYCLE; newScatter(); }
+
+  const yaw = total * SPIN, c = Math.cos(yaw), s = Math.sin(yaw), ct = Math.cos(TILT), st = Math.sin(TILT);
+  const m = [c, 0, s,  st * s, ct, -st * c,  -ct * s, st, ct * c];
+  const rot = (a, i, r) => m[r * 3] * a[i * 3] + m[r * 3 + 1] * a[i * 3 + 1] + m[r * 3 + 2] * a[i * 3 + 2];
+  const breathe = 1 + 0.015 * Math.sin(total * 1.7), px = H / 1080;
+
+  for (let i = 0; i < N; i++) {
+    const X = rot(pts, i, 0), Y = rot(pts, i, 1), Z = rot(pts, i, 2);
+    const persp = 3.6 / (3.6 - Z) * scale * breathe;
+    let x = X * persp, y = -Y * persp;
+
+    let nx = rot(nrm, i, 0), ny = rot(nrm, i, 1), nz = rot(nrm, i, 2);
+    if (nz < 0) { nx = -nx; ny = -ny; nz = -nz; }
+    const diffuse = clamp(nx * L[0] + ny * L[1] + nz * L[2], 0, 1);
+    const depth = clamp((Z + 0.9) / 1.8, 0, 1);
+    let lum = 0.02 + 0.40 * diffuse + 0.22 * depth + 0.12 * radial[i] ** 3 + 0.18 * edge[i] + jitter[i];
+    lum *= 0.45 + 0.55 * depth;
+
+    let ang = Math.atan2(rot(tng, i, 1), rot(tng, i, 0)) * 180 / Math.PI;
+    ang = (((ang + 90) % 180) + 180) % 180 - 90;
+    angs[i] = (clamp(Math.round((ang + 90) / 15), 0, 12) * 15 - 90) * Math.PI / 180;
+
+    let alpha = 1;
+    if (t < T_BUILD) {
+      const a = smooth((t - go[i]) / (T_BUILD - 3.9));
+      const drift = Math.sin(total * 1.3 + born[i] * 7) * 6 * px;
+      const sx = startX[i] * W, sy = startY[i] * H;
+      x = sx + drift + (x - sx - drift) * a + Math.sin(a * Math.PI) * -sy * 0.25;
+      y = sy + drift + (y - sy - drift) * a + Math.sin(a * Math.PI) * sx * 0.25;
+      alpha = smooth((t - born[i]) / 1.2) * (0.6 + 0.4 * a);
+      lum = lum * a + 0.65 * (1 - a);
+    } else if (t >= T_BUILD + T_HOLD) {
+      const tb = t - T_BUILD - T_HOLD;
+      const q = clamp((tb - leave[i]) / 3.2, 0, 1);
+      const move = (1 - (1 - q) ** 2) * q ** 0.3 * H;
+      x += flyX[i] * move + Math.sin(q * 6 + born[i] * 4) * q * H * 0.03;
+      y += flyY[i] * move + q * q * H * 0.12;
+      alpha = tb >= T_BREAK - 0.05 ? 0 : 1 - smooth((q - 0.25) / 0.75);
+    }
+    xs[i] = cx + x; ys[i] = cy + y; zs[i] = Z;
+    shades[i] = clamp(lum * (SHADES - 1), 0, SHADES - 1) | 0;
+    alphas[i] = Math.ceil(alpha * ALPHAS);
+  }
+
+  order.sort((a, b) => zs[a] - zs[b]);                  // сначала дальние
+  nv = 0;
+  for (const i of order) {
+    if (!alphas[i]) continue;
+    const col = PALETTE[shades[i]];
+    pushSprite(xs[i], ys[i], rects.words[kind[i]][size[i]], angs[i],
+               col[0] / 255, col[1] / 255, col[2] / 255, alphas[i] / ALPHAS);
+  }
+
+  const whole = smooth((t - 3.0) / 3.5) * (1 - smooth((t - T_BUILD - T_HOLD) / 2.5));
+
+  // 1) сцена: сияние и надписи
+  gl.bindFramebuffer(gl.FRAMEBUFFER, scene.fb);
+  gl.viewport(0, 0, scene.w, scene.h);
+  gl.clearColor(0, 0, 0, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  if (whole > 0.01) {
+    gl.useProgram(haloProg);
+    const u = n => gl.getUniformLocation(haloProg, n);
+    gl.uniform2f(u("res"), W, H);
+    gl.uniform2f(u("center"), cx, cy);
+    gl.uniform1f(u("radius"), scale * 1.45);
+    gl.uniform1f(u("power"), whole);
+    drawQuad(haloProg, scene, true);
+  }
+  drawSprites(false);
+
+  // 2) свечение (bloom)
+  copy(scene, quarter, 1 / W, 1 / H, [1, 1, 1], false);
+  copy(quarter, tiny, 0.25 / tiny.w, 0.25 / tiny.h, [1, 1, 1], false);
+  copy(tiny, quarter, 0.25 / tiny.w, 0.25 / tiny.h, [1, 1, 1], false);
+  copy(scene, null, 0, 0, [1, 1, 1], false);
+  copy(quarter, null, 0.5 / quarter.w, 0.5 / quarter.h, [125 / 255, 90 / 255, 110 / 255], true);
+
+  // 3) блёстки
+  nv = 0;
+  for (let k = 0; k < N_SPARK; k++) {
+    const i = sparkId[k], v = Math.sin(total * sparkSpeed[k] + sparkPhase[k]);
+    if (v > 0.8 && whole > 0.5 && zs[i] > -0.1)
+      pushSprite(xs[i], ys[i], rects.stars[Math.min(2, (v - 0.8) * 15 | 0)], 0, 1, 1, 1, 1);
+  }
+  drawSprites(true);
+}
+
+if (gl) {
+  newScatter();
+  // в оригинале это пробел: касание сразу рассыпает собранную розу
+  addEventListener("pointerdown", () => { if (t >= T_BUILD && t < T_BUILD + T_HOLD) t = T_BUILD + T_HOLD; });
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
